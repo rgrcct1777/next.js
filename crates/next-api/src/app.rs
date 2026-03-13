@@ -1290,24 +1290,27 @@ impl AppEndpoint {
         let app_entry = self.app_endpoint_entry().await?;
         let runtime = app_entry.config.await?.runtime.unwrap_or_default();
 
+        // By only collecting the correct runtime, modules emitted for the other runtime are
+        // never even compiled if unused.
         Ok(Vc::cell(vec![
             // Collect inline "use server" function inside of RSC modules
             ResolvedVc::upcast(
                 ServerActionCollectModule::new(
-                    rcstr!("next/server-actions"),
+                    match runtime {
+                        NextRuntime::NodeJs => rcstr!("next/server-actions/rsc-nodejs"),
+                        NextRuntime::Edge => rcstr!("next/server-actions/rsc-edge"),
+                    },
                     this.page.to_string().into(),
                 )
                 .to_resolved()
                 .await?,
             ),
             // Collect "use server" modules imported from client components.
-            // By only collecting the correct runtime, modules emitted for the other runtime are
-            // never even compiled.
             ResolvedVc::upcast(
                 ServerActionCollectModule::new(
                     match runtime {
-                        NextRuntime::NodeJs => rcstr!("next/server-actions/node"),
-                        NextRuntime::Edge => rcstr!("next/server-actions/edge"),
+                        NextRuntime::NodeJs => rcstr!("next/server-actions/browser-nodejs"),
+                        NextRuntime::Edge => rcstr!("next/server-actions/browser-edge"),
                     },
                     this.page.to_string().into(),
                 )

@@ -103,10 +103,11 @@ async fn collect_actions(
                     hash.to_string(),
                     (
                         match namespace.as_str() {
-                            "next/server-actions" => ActionLayer::Rsc,
-                            "next/server-actions/edge" | "next/server-actions/node" => {
-                                ActionLayer::ActionBrowser
+                            "next/server-actions/rsc-edge" | "next/server-actions/rsc-nodejs" => {
+                                ActionLayer::Rsc
                             }
+                            "next/server-actions/browser-edge"
+                            | "next/server-actions/browser-nodejs" => ActionLayer::ActionBrowser,
                             _ => bail!("unexpected namespace {namespace} for collected reference"),
                         },
                         ActionMeta {
@@ -221,8 +222,8 @@ type HashToLayerNameModule = Vec<(
 #[turbo_tasks::value(transparent)]
 pub struct AllActions(HashToLayerNameModule);
 
-/// This module performs what `__turbopack_collect__({namespace: 'next/server-actions'})` would do
-/// chunking-wise. Except that we collect the list manually into a separate JSON, so
+/// This module performs what `__turbopack_collect__({namespace: 'next/server-actions/*'})` would
+/// do chunking-wise. Except that we collect the list manually into a separate JSON, so
 /// __turbopack_collect__ would unnecessarily codegen a big list of server actions.
 #[turbo_tasks::value]
 pub struct ServerActionCollectModule {
