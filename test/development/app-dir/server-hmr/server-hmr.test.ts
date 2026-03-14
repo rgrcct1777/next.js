@@ -178,5 +178,35 @@ describe('server-hmr', () => {
         expect(updated).toBe('version: 1')
       })
     })
+
+    itTurbopackDev(
+      'reflects dependency changes via server HMR without a full module cache invalidation',
+      async () => {
+        const initial = await next
+          .fetch('/api/with-dep')
+          .then((res) => res.json())
+        expect(initial.depMessage).toBe('original message')
+        const initialDepEvaluatedAt = initial.depEvaluatedAt
+
+        // Change only the dependency module, not the route itself
+        await next.patchFile('app/api/with-dep/dep.ts', (content) =>
+          content.replace('original message', 'updated message')
+        )
+
+        await retry(async () => {
+          const updated = await next
+            .fetch('/api/with-dep')
+            .then((res) => res.json())
+
+          // The dependency update should be reflected in the response
+          expect(updated.depMessage).toBe('updated message')
+
+          // The dependency module itself should have been re-evaluated
+          // (its module-level timestamp must change), confirming that the dep
+          // was updated via server HMR rather than just served stale
+          expect(updated.depEvaluatedAt).not.toBe(initialDepEvaluatedAt)
+        })
+      }
+    )
   })
 })

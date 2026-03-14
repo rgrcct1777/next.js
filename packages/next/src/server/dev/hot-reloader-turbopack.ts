@@ -602,7 +602,7 @@ export async function createHotReloaderTurbopack(
       join(distDir, p)
     )
 
-    const { type: entryType, page } = splitEntryKey(key)
+    const { type: entryType } = splitEntryKey(key)
 
     // Server HMR applies to all App Router entries built with the Turbopack
     // Node.js runtime: both app pages and route handlers. Edge routes,
@@ -612,19 +612,6 @@ export async function createHotReloaderTurbopack(
       experimentalServerFastRefresh &&
       entryType === 'app' &&
       writtenEndpoint.type !== 'edge'
-
-    // Route handlers (app-route) reference userland exports directly via
-    // AppRouteRouteModule.userland, captured at module instantiation time.
-    // Unlike app pages which use __next_app__.require() for dynamic devModuleCache
-    // lookup, route handler exports are static. After HMR updates devModuleCache,
-    // we must re-execute the entry chunk so requirePage() picks up fresh exports.
-    const isAppRoute =
-      usesServerHmr &&
-      writtenEndpoint.type === 'nodejs' &&
-      currentEntrypoints.app.get(page)?.type === 'app-route'
-    const entryAbsPath = isAppRoute
-      ? join(distDir, writtenEndpoint.entryPath)
-      : null
 
     const filesToDelete: string[] = []
     for (const file of serverPaths) {
@@ -637,11 +624,7 @@ export async function createHotReloaderTurbopack(
         // and edge runtime module contexts.
         force ||
         !usesServerHmr ||
-        !serverHmrSubscriptions?.has(relativePath) ||
-        // For app route handlers: always clear the entry chunk so the next
-        // requirePage() call re-executes it and picks up updated module exports
-        // from devModuleCache after HMR fires.
-        file === entryAbsPath
+        !serverHmrSubscriptions?.has(relativePath)
       ) {
         filesToDelete.push(file)
       }

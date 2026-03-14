@@ -70,6 +70,12 @@ pub async fn get_app_route_entry(
         })
         .unwrap_or("\"\"");
 
+    // Build the userland getter expression: a function that calls turbopack's
+    // require on the userland inner asset so devModuleCache is queried on each
+    // request, enabling server HMR to pick up updated exports without
+    // re-executing the entry chunk.
+    let userland_getter = format!("() => require(\"{}\")", inner);
+
     // Load the file from the next.js codebase.
     let virtual_source = load_next_js_template(
         "app-route.js",
@@ -81,9 +87,11 @@ pub async fn get_app_route_entry(
             // TODO(alexkirsz) Is this necessary?
             ("VAR_DEFINITION_BUNDLE_PATH", ""),
             ("VAR_RESOLVED_PAGE_PATH", &path.value_to_string().await?),
-            ("VAR_USERLAND", &inner),
         ],
-        [("nextConfigOutput", output_type)],
+        [
+            ("nextConfigOutput", output_type),
+            ("__next_route_userland__", &userland_getter),
+        ],
         [],
     )
     .await?;
