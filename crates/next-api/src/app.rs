@@ -57,7 +57,7 @@ use turbopack_core::{
     ident::{AssetIdent, Layer},
     module::{Module, Modules},
     module_graph::{
-        GraphEntries, ModuleGraph, SingleModuleGraph, VisitedModules,
+        GraphCollectingMode, GraphEntries, ModuleGraph, SingleModuleGraph, VisitedModules,
         binding_usage_info::compute_binding_usage_info,
         chunk_group_info::{ChunkGroup, ChunkGroupEntry},
     },
@@ -974,6 +974,7 @@ impl AppProject {
         &self,
         rsc_entry: ResolvedVc<Box<dyn Module>>,
         server_action_loader_modules: ResolvedVc<Modules>,
+        ignored_collected_namespace: Vc<Vec<RcStr>>,
         client_shared_entries: Vc<EvaluatableAssets>,
         has_layout_segments: bool,
     ) -> Result<Vc<ModuleGraph>> {
@@ -1002,6 +1003,14 @@ impl AppProject {
 
                 let mut graphs = vec![];
                 let visited_modules = if has_layout_segments {
+                    let graph_collecting_mode = GraphCollectingMode::IncompleteGraph {
+                        ignored_collected_namespace: ignored_collected_namespace
+                            .await?
+                            .into_iter()
+                            .cloned()
+                            .collect(),
+                    };
+
                     let ServerEntries {
                         server_utils,
                         server_component_entries,
@@ -1024,6 +1033,7 @@ impl AppProject {
                         VisitedModules::empty(),
                         should_trace,
                         should_read_binding_usage,
+                        graph_collecting_mode.clone(),
                     );
                     graphs.push(graph);
                     let mut visited_modules = VisitedModules::from_graph(graph);
@@ -1040,6 +1050,7 @@ impl AppProject {
                             visited_modules,
                             should_trace,
                             should_read_binding_usage,
+                            graph_collecting_mode.clone(),
                         );
                         graphs.push(graph);
                         let is_layout = module.server_path().await?.file_stem() == Some("layout");
@@ -1062,6 +1073,7 @@ impl AppProject {
                         VisitedModules::empty(),
                         should_trace,
                         should_read_binding_usage,
+                        GraphCollectingMode::CompleteGraph,
                     );
                     graphs.push(graph);
                     VisitedModules::from_graph(graph)
@@ -1072,6 +1084,7 @@ impl AppProject {
                     visited_modules,
                     should_trace,
                     should_read_binding_usage,
+                    GraphCollectingMode::CompleteGraph,
                 );
                 graphs.push(graph);
 
@@ -1285,8 +1298,7 @@ impl AppEndpoint {
     }
 
     #[turbo_tasks::function]
-    async fn server_action_loader_modules(self: Vc<Self>) -> Result<Vc<Modules>> {
-        let this = self.await?;
+    async fn server_action_loader_collect_namespaces(self: Vc<Self>) -> Result<Vc<Vec<RcStr>>> {
         let app_entry = self.app_endpoint_entry().await?;
         let runtime = app_entry.config.await?.runtime.unwrap_or_default();
 
@@ -1294,30 +1306,41 @@ impl AppEndpoint {
         // never even compiled if unused.
         Ok(Vc::cell(vec![
             // Collect inline "use server" function inside of RSC modules
-            ResolvedVc::upcast(
-                ServerActionCollectModule::new(
-                    match runtime {
-                        NextRuntime::NodeJs => rcstr!("next/server-actions/rsc-nodejs"),
-                        NextRuntime::Edge => rcstr!("next/server-actions/rsc-edge"),
-                    },
-                    this.page.to_string().into(),
-                )
-                .to_resolved()
-                .await?,
-            ),
+            match runtime {
+                NextRuntime::NodeJs => rcstr!("next/server-actions/rsc-nodejs"),
+                NextRuntime::Edge => rcstr!("next/server-actions/rsc-edge"),
+            },
             // Collect "use server" modules imported from client components.
-            ResolvedVc::upcast(
-                ServerActionCollectModule::new(
-                    match runtime {
-                        NextRuntime::NodeJs => rcstr!("next/server-actions/browser-nodejs"),
-                        NextRuntime::Edge => rcstr!("next/server-actions/browser-edge"),
-                    },
-                    this.page.to_string().into(),
-                )
-                .to_resolved()
-                .await?,
-            ),
+            match runtime {
+                NextRuntime::NodeJs => rcstr!("next/server-actions/browser-nodejs"),
+                NextRuntime::Edge => rcstr!("next/server-actions/browser-edge"),
+            },
         ]))
+    }
+
+    #[turbo_tasks::function]
+    async fn server_action_loader_modules(self: Vc<Self>) -> Result<Vc<Modules>> {
+        let this = self.await?;
+        let namespaces = self.server_action_loader_collect_namespaces().await?;
+
+        // By only collecting the correct runtime, modules emitted for the other runtime are
+        // never even compiled if unused.
+        Ok(Vc::cell(
+            namespaces
+                .iter()
+                .map(async |namespace| {
+                    Ok(ResolvedVc::upcast(
+                        ServerActionCollectModule::new(
+                            namespace.clone(),
+                            this.page.to_string().into(),
+                        )
+                        .to_resolved()
+                        .await?,
+                    ))
+                })
+                .try_join()
+                .await?,
+        ))
     }
 
     #[turbo_tasks::function]
@@ -1372,11 +1395,10 @@ impl AppEndpoint {
 
         let is_app_page = matches!(this.ty, AppEndpointType::Page { .. });
 
-        let server_action_loader_modules = self.server_action_loader_modules();
-
         let module_graph = this.app_project.app_module_graph(
             *rsc_entry,
-            server_action_loader_modules,
+            self.server_action_loader_modules(),
+            self.server_action_loader_collect_namespaces(),
             // We only need the client runtime entries for pages not for Route Handlers
             if is_app_page {
                 this.app_project.client_runtime_entries()
@@ -2212,12 +2234,12 @@ impl Endpoint for AppEndpoint {
     async fn module_graphs(self: Vc<Self>) -> Result<Vc<ModuleGraphs>> {
         let this = self.await?;
         let app_entry = self.app_endpoint_entry().await?;
-        let server_action_loader_modules = self.server_action_loader_modules();
         let module_graph = this
             .app_project
             .app_module_graph(
                 *app_entry.rsc_entry,
-                server_action_loader_modules,
+                self.server_action_loader_modules(),
+                self.server_action_loader_collect_namespaces(),
                 this.app_project.client_runtime_entries(),
                 matches!(this.ty, AppEndpointType::Page { .. }),
             )
