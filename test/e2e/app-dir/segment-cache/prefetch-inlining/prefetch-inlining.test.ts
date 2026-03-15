@@ -1,4 +1,6 @@
+import type * as Playwright from 'playwright'
 import { nextTestSetup } from 'e2e-utils'
+import { createRouterAct } from 'router-act'
 
 // Bit values from PrefetchHint enum (const enum, so we duplicate values here)
 const ParentInlinedIntoSelf = 0b100000 // 32
@@ -162,14 +164,10 @@ describe('prefetch inlining', () => {
     // accepts (children). The @sidebar slot doesn't receive the parent's
     // data and is fetched independently.
     //
-    // Turbopack and webpack produce slightly different route tree structures
-    // for parallel routes (turbopack adds a "(slot)" intermediate segment),
-    // so we use separate snapshots for each.
-    // Turbopack and webpack produce slightly different route tree structures
-    // for parallel routes. Turbopack adds a "(slot)" intermediate segment
-    // for the @sidebar slot; webpack puts __PAGE__ directly under it.
     const data = await fetchRouteTreePrefetch(next, '/test-parallel')
     if (isTurbopack) {
+      // Turbopack iterates children before @sidebar, so the parent
+      // inlines into children/__PAGE__.
       expect(renderInliningTree(data.tree)).toMatchInlineSnapshot(`
        "
                 ⇣  root
@@ -180,6 +178,8 @@ describe('prefetch inlining', () => {
        "
       `)
     } else {
+      // Webpack iterates @sidebar before children, so the parent
+      // inlines into @sidebar/__PAGE__ instead.
       expect(renderInliningTree(data.tree)).toMatchInlineSnapshot(`
        "
                 ⇣  root
@@ -264,5 +264,113 @@ describe('prefetch inlining', () => {
     // pattern, not concrete path)
     const data2 = await fetchRouteTreePrefetch(next, '/test-dynamic/world')
     expect(renderInliningTree(data2.tree)).toBe(helloTree)
+  })
+
+  it('stale hints: no failed requests when re-prefetching a build-time static page', async () => {
+    // At build time, the initial RSC payload embedded in the HTML is
+    // generated before inlining hints are computed. If the client uses that
+    // stale tree to make prefetch decisions, it may request individual
+    // segments that don't exist as standalone responses (because they're
+    // inlined into a bundle). The server marks these trees with
+    // InliningHintsStale so the client immediately expires the route cache
+    // entry and re-fetches the correct tree from /_tree.
+    //
+    // To trigger this, we start on a page with multiple inlined segments
+    // so the stale tree gets cached. Then we navigate to the home page and
+    // back. If InliningHintsStale works correctly, the client will have
+    // re-fetched the correct tree and cached all segments, so the
+    // navigation back should be fully cached with no network requests.
+    //
+    // We also verify that no 204 (No Content) responses occur, which
+    // would indicate the client tried to fetch an individually-addressed
+    // segment that was actually inlined into a bundle.
+    let page: Playwright.Page
+    const browser = await next.browser('/test-stale-hints/nested/deep', {
+      beforePageLoad(p: Playwright.Page) {
+        page = p
+      },
+    })
+
+    // Track all responses to check for 204s or other error statuses.
+    const responses: Array<{ url: string; status: number }> = []
+    page!.on('response', (response: Playwright.Response) => {
+      responses.push({
+        url: response.url(),
+        status: response.status(),
+      })
+    })
+
+    const act = createRouterAct(page!)
+
+    // Navigate to the home page.
+    await act(async () => {
+      await browser.elementByCss('input[data-link-accordion="/"]').click()
+      await browser.elementByCss('a[href="/"]').click()
+    })
+
+    // Reveal the link back to the original route and navigate. The route
+    // tree may need re-fetching (the stale entry was expired), but all
+    // segment data should already be cached from the initial HTML payload.
+    // The key assertion is that no 204 responses occur — a 204 would mean
+    // the client tried to fetch an individual segment that was inlined
+    // into a bundle and doesn't exist as a standalone response.
+    await act(async () => {
+      await browser
+        .elementByCss(
+          'input[data-link-accordion="/test-stale-hints/nested/deep"]'
+        )
+        .click()
+      await browser
+        .elementByCss('a[href="/test-stale-hints/nested/deep"]')
+        .click()
+    })
+
+    // Verify we arrived at the page.
+    expect(await browser.elementByCss('#page-stale-hints').text()).toBe(
+      'Stale hints page'
+    )
+
+    // No 204 or error responses should have occurred at any point.
+    const badResponses = responses.filter(
+      (r) => r.status === 204 || r.status >= 400
+    )
+    expect(badResponses).toEqual([])
+  })
+
+  it('instant false at root: does not prefetch segment data', async () => {
+    // TODO: This test exists as a temporary mitigation for a bug where
+    // routes with `instant = false` at the root segment cause the
+    // prerender to run per-request instead of being cached. Until that
+    // bug is fixed (see https://github.com/vercel/next.js/pull/91407),
+    // we fall back to treating every segment as unprefetchable. This
+    // test verifies that fallback works — the route builds successfully
+    // and the client doesn't attempt to prefetch any segment data.
+    let page: Playwright.Page
+    const browser = await next.browser('/', {
+      beforePageLoad(p: Playwright.Page) {
+        page = p
+      },
+    })
+    const act = createRouterAct(page!)
+
+    // Reveal the link to trigger a prefetch. Since all segments are
+    // treated as PrefetchDisabled, the client should fetch the route
+    // tree but not any segment data.
+    await act(async () => {
+      await browser
+        .elementByCss('input[data-link-accordion="/test-instant-false-root"]')
+        .click()
+    })
+
+    // The static page content should NOT appear in any prefetch response
+    // because all segments are marked as unprefetchable.
+    await act(
+      async () => {
+        await browser.elementByCss('a[href="/test-instant-false-root"]').click()
+      },
+      // The page content should not have been prefetched — it will be
+      // fetched during navigation instead.
+      { includes: 'Static page below instant:false root' }
+    )
   })
 })
